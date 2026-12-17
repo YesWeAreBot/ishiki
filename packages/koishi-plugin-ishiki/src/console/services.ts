@@ -6,6 +6,8 @@ import type { ModelsDocument, UsageSnapshot } from "../manage/types.js";
 import { requireJevTrace, type JevSnapshot, type JevTrace } from "../wakeup/jev.engine.js";
 import type { ProfilesSnapshot, RuntimesSnapshot, SessionsSnapshot } from "./types.js";
 
+const SHARED_SNAPSHOT_TTL_MS = 1000;
+
 abstract class IshikiService<T> extends DataService<T> {
   constructor(
     ctx: Context,
@@ -13,6 +15,41 @@ abstract class IshikiService<T> extends DataService<T> {
     protected readonly host: Ishiki,
   ) {
     super(ctx, key, { authority: 1 });
+  }
+}
+
+/**
+ * 控制台广播时会按已连接客户端数量并发调用 `get()`；
+ * 对客户端无关的重快照服务合并进行中的读取并在短窗口内复用，避免 N 倍重复扫描。
+ */
+abstract class SharedIshikiService<T> extends IshikiService<T> {
+  private pending: Promise<T> | undefined;
+  private cachedValue: T | undefined;
+  private cachedAt = 0;
+
+  protected abstract load(): Promise<T>;
+
+  override async refresh(forced = true): Promise<void> {
+    this.cachedAt = 0;
+    await super.refresh(forced);
+  }
+
+  override async get(): Promise<T> {
+    if (this.pending !== undefined) return this.pending;
+    if (this.cachedValue !== undefined && Date.now() - this.cachedAt < SHARED_SNAPSHOT_TTL_MS) {
+      return this.cachedValue;
+    }
+    const task = this.load()
+      .then((value) => {
+        this.cachedValue = value;
+        this.cachedAt = Date.now();
+        return value;
+      })
+      .finally(() => {
+        if (this.pending === task) this.pending = undefined;
+      });
+    this.pending = task;
+    return task;
   }
 }
 
@@ -51,22 +88,22 @@ export class RuntimesProvider extends IshikiService<RuntimesSnapshot> {
   }
 }
 
-export class SessionsProvider extends IshikiService<SessionsSnapshot> {
+export class SessionsProvider extends SharedIshikiService<SessionsSnapshot> {
   constructor(ctx: Context, host: Ishiki) {
     super(ctx, "ishikiSessions", host);
   }
 
-  override async get(): Promise<SessionsSnapshot> {
+  protected override async load(): Promise<SessionsSnapshot> {
     return { sessions: await this.host.management.sessions.list() };
   }
 }
 
-export class UsageProvider extends IshikiService<UsageSnapshot> {
+export class UsageProvider extends SharedIshikiService<UsageSnapshot> {
   constructor(ctx: Context, host: Ishiki) {
     super(ctx, "ishikiUsage", host);
   }
 
-  override async get(): Promise<UsageSnapshot> {
+  protected override async load(): Promise<UsageSnapshot> {
     const usage = this.host.management.usage;
     await usage.sync();
     return usage.snapshot();
