@@ -42,10 +42,23 @@ interface FileStats {
   lines: number;
 }
 
-interface UsageScan {
+interface FileScanCheckpoint {
   size: number;
   mtimeMs: number;
+  ino: number;
+  birthtimeMs: number;
+  completeNewline: boolean;
+  lines: number;
+  head: Buffer;
+}
+
+interface StatsScan extends FileScanCheckpoint {
+  stats: FileStats;
+}
+
+interface UsageScan extends FileScanCheckpoint {
   records: UsageRecord[];
+  turnsWithUsage: Set<string>;
 }
 
 export interface SessionArchiveResult {
@@ -62,6 +75,7 @@ export interface SessionArchivePlan {
 }
 
 const CHUNK = 64 * 1024;
+const HEAD_FINGERPRINT_BYTES = 64;
 
 /** 归档目录名：本地时间 `YYYYMMDD-HHmmss` 加 uuid，避免同一秒内冲突。 */
 function archiveStamp(date: Date): string {
@@ -113,6 +127,92 @@ async function scanLines(
     }
     buffer += decoder.end();
     if (buffer.length > 0) visit(buffer.replace(/\r$/, ""), lineStart, line, lineStart + Buffer.byteLength(buffer, "utf8"));
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * 逐行扫描 JSONL，并支持在文件仅发生完整行追加时从上次字节偏移增量续读。
+ * 当文件被截断、原地覆写或上次末尾未以换行符结束时，自动调用 `onReset` 并从偏移 0 全量重扫。
+ */
+async function scanLinesTracked(
+  file: string,
+  checkpoint: FileScanCheckpoint | undefined,
+  onReset: () => void,
+  visit: (text: string, offset: number, line: number, nextOffset: number) => boolean | void,
+): Promise<FileScanCheckpoint> {
+  const handle = await open(file, "r");
+  try {
+    const info = await handle.stat();
+    let canIncremental =
+      checkpoint !== undefined &&
+      checkpoint.size > 0 &&
+      checkpoint.completeNewline &&
+      checkpoint.ino === info.ino &&
+      checkpoint.birthtimeMs === info.birthtimeMs &&
+      info.size >= checkpoint.size;
+    if (canIncremental && checkpoint !== undefined && checkpoint.head.length > 0) {
+      const probe = Buffer.allocUnsafe(checkpoint.head.length);
+      const { bytesRead } = await handle.read(probe, 0, probe.length, 0);
+      if (bytesRead !== checkpoint.head.length || !probe.equals(checkpoint.head)) {
+        canIncremental = false;
+      }
+    }
+
+    let position = canIncremental && checkpoint !== undefined ? checkpoint.size : 0;
+    let line = canIncremental && checkpoint !== undefined ? checkpoint.lines + 1 : 1;
+    let lineStart = position;
+    if (!canIncremental) onReset();
+
+    let head = canIncremental && checkpoint !== undefined ? checkpoint.head : Buffer.allocUnsafe(Math.min(HEAD_FINGERPRINT_BYTES, info.size));
+    let headFilled = canIncremental ? head.length : 0;
+    let buffer = "";
+    let lastByte = -1;
+    let readAny = false;
+    const decoder = new StringDecoder("utf8");
+    while (position < info.size) {
+      const chunk = Buffer.allocUnsafe(Math.min(CHUNK, info.size - position));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+      if (bytesRead === 0) break;
+      readAny = true;
+      lastByte = chunk[bytesRead - 1];
+      if (headFilled < head.length) {
+        const take = Math.min(head.length - headFilled, bytesRead);
+        chunk.copy(head, headFilled, 0, take);
+        headFilled += take;
+      }
+      position += bytesRead;
+      buffer += decoder.write(chunk.subarray(0, bytesRead));
+      let index = buffer.indexOf("\n");
+      while (index >= 0) {
+        const raw = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        const text = raw.replace(/\r$/, "");
+        const offset = lineStart;
+        lineStart += Buffer.byteLength(raw, "utf8") + 1;
+        const stop = visit(text, offset, line, lineStart);
+        line++;
+        if (stop) break;
+        index = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.end();
+    if (buffer.length > 0) {
+      visit(buffer.replace(/\r$/, ""), lineStart, line, lineStart + Buffer.byteLength(buffer, "utf8"));
+      line++;
+    }
+    if (headFilled < head.length) head = head.subarray(0, headFilled);
+    const completeNewline = info.size === 0 ? true : readAny ? lastByte === 10 : canIncremental;
+    return {
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      ino: info.ino,
+      birthtimeMs: info.birthtimeMs,
+      completeNewline,
+      lines: line - 1,
+      head,
+    };
   } finally {
     await handle.close();
   }
@@ -229,8 +329,10 @@ function entryCost(entry: LogEntry): number {
 }
 
 export class SessionsManager {
-  private readonly statsCache = new Map<string, FileStats>();
+  private readonly statsCache = new Map<string, StatsScan>();
   private readonly usageCache = new Map<string, UsageScan>();
+  private readonly statsPending = new Map<string, Promise<FileStats>>();
+  private readonly usagePending = new Map<string, Promise<UsageRecord[]>>();
 
   constructor(
     private readonly host: Ishiki,
@@ -503,85 +605,130 @@ export class SessionsManager {
 
   private async statsOf(file: string): Promise<FileStats> {
     if (!existsSync(file)) {
+      this.statsCache.delete(file);
       return { size: 0, mtimeMs: 0, entries: 0, messages: 0, turns: 0, tokens: 0, corrupt: 0, lines: 0 };
     }
     const info = await stat(file);
     const cached = this.statsCache.get(file);
-    if (cached !== undefined && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return cached;
-    const stats: FileStats = { size: info.size, mtimeMs: info.mtimeMs, entries: 0, messages: 0, turns: 0, tokens: 0, corrupt: 0, lines: 0 };
-    await scanLines(file, 0, 1, (text) => {
-      stats.lines++;
-      if (text.length === 0) return false;
-      let entry: LogEntry;
-      try {
-        entry = JSON.parse(text) as LogEntry;
-      } catch {
-        stats.corrupt++;
-        return false;
-      }
-      stats.entries++;
-      const timestamp = typeof entry.timestamp === "number" ? entry.timestamp : undefined;
-      if (timestamp !== undefined && (stats.lastActivity === undefined || timestamp > stats.lastActivity)) stats.lastActivity = timestamp;
-      if (entry.type === "message") {
-        stats.messages++;
-        stats.tokens += entryCost(entry);
-      }
-      if (entry.type === "event" && textField(fields(entry.data), "type") === "turn.done") stats.turns++;
-      return false;
+    if (cached !== undefined && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return cached.stats;
+    const pending = this.statsPending.get(file);
+    if (pending !== undefined) return pending;
+
+    const task = this.scanStats(file).finally(() => {
+      if (this.statsPending.get(file) === task) this.statsPending.delete(file);
     });
-    this.statsCache.set(file, stats);
+    this.statsPending.set(file, task);
+    return task;
+  }
+
+  private async scanStats(file: string): Promise<FileStats> {
+    const latest = this.statsCache.get(file);
+    let stats: FileStats =
+      latest !== undefined ? { ...latest.stats } : { size: 0, mtimeMs: 0, entries: 0, messages: 0, turns: 0, tokens: 0, corrupt: 0, lines: 0 };
+    const checkpoint = await scanLinesTracked(
+      file,
+      latest,
+      () => {
+        stats = { size: 0, mtimeMs: 0, entries: 0, messages: 0, turns: 0, tokens: 0, corrupt: 0, lines: 0 };
+      },
+      (text) => {
+        stats.lines++;
+        if (text.length === 0) return false;
+        let entry: LogEntry;
+        try {
+          entry = JSON.parse(text) as LogEntry;
+        } catch {
+          stats.corrupt++;
+          return false;
+        }
+        stats.entries++;
+        const timestamp = typeof entry.timestamp === "number" ? entry.timestamp : undefined;
+        if (timestamp !== undefined && (stats.lastActivity === undefined || timestamp > stats.lastActivity)) stats.lastActivity = timestamp;
+        if (entry.type === "message") {
+          stats.messages++;
+          stats.tokens += entryCost(entry);
+        }
+        if (entry.type === "event" && textField(fields(entry.data), "type") === "turn.done") stats.turns++;
+        return false;
+      },
+    );
+    stats.size = checkpoint.size;
+    stats.mtimeMs = checkpoint.mtimeMs;
+    this.statsCache.set(file, { ...checkpoint, lines: stats.lines, stats });
     return stats;
   }
 
   private async usageOf(record: SessionRecord): Promise<UsageRecord[]> {
-    if (!existsSync(record.file)) return [];
+    if (!existsSync(record.file)) {
+      this.usageCache.delete(record.file);
+      return [];
+    }
     const info = await stat(record.file);
     const cached = this.usageCache.get(record.file);
     if (cached !== undefined && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return cached.records;
+    const pending = this.usagePending.get(record.file);
+    if (pending !== undefined) return pending;
 
-    const collected: UsageRecord[] = [];
-    const turnsWithUsage = new Set<string>();
-    await scanLines(record.file, 0, 1, (text) => {
-      if (text.length === 0) return false;
-      let entry: LogEntry;
-      try {
-        entry = JSON.parse(text) as LogEntry;
-      } catch {
-        return false;
-      }
-      const data = fields(entry.data);
-      if (entry.type === "message") {
-        if (textField(data, "role") !== "assistant") return false;
-        if (entry.turnId !== undefined) turnsWithUsage.add(entry.turnId);
-        collected.push(
-          this.usageRecord(record, entry, { provider: textField(data, "provider"), modelId: textField(data, "modelId"), usage: readUsage(data?.usage) }),
-        );
-      } else if (entry.type === "ishiki.chat.compact") {
-        const attempts = Array.isArray(data?.attempts) ? data.attempts : [];
-        for (const [index, item] of attempts.entries()) {
-          const attempt = fields(item);
-          const usage = readUsage(attempt?.usage);
-          if (usage === undefined) continue;
-          collected.push(
-            this.usageRecord(
-              record,
-              entry,
-              { provider: textField(attempt, "provider"), modelId: textField(attempt, "modelId"), usage },
-              `${entry.id}-attempt-${index + 1}`,
-            ),
-          );
-        }
-      } else if (entry.type === "event") {
-        if (textField(data, "type") !== "turn.done") return false;
-        const usage = readUsage(data?.totalUsage);
-        if (usage === undefined) return false;
-        const turnId = textField(data, "turnId") ?? entry.turnId ?? "turn";
-        if (turnsWithUsage.has(turnId)) return false;
-        collected.push(this.usageRecord(record, entry, { usage }, `turn:${turnId}`));
-      }
-      return false;
+    const task = this.scanUsage(record).finally(() => {
+      if (this.usagePending.get(record.file) === task) this.usagePending.delete(record.file);
     });
-    this.usageCache.set(record.file, { size: info.size, mtimeMs: info.mtimeMs, records: collected });
+    this.usagePending.set(record.file, task);
+    return task;
+  }
+
+  private async scanUsage(record: SessionRecord): Promise<UsageRecord[]> {
+    const latest = this.usageCache.get(record.file);
+    let collected: UsageRecord[] = latest !== undefined ? [...latest.records] : [];
+    let turnsWithUsage = latest !== undefined ? new Set(latest.turnsWithUsage) : new Set<string>();
+    const checkpoint = await scanLinesTracked(
+      record.file,
+      latest,
+      () => {
+        collected = [];
+        turnsWithUsage = new Set<string>();
+      },
+      (text) => {
+        if (text.length === 0) return false;
+        let entry: LogEntry;
+        try {
+          entry = JSON.parse(text) as LogEntry;
+        } catch {
+          return false;
+        }
+        const data = fields(entry.data);
+        if (entry.type === "message") {
+          if (textField(data, "role") !== "assistant") return false;
+          if (entry.turnId !== undefined) turnsWithUsage.add(entry.turnId);
+          collected.push(
+            this.usageRecord(record, entry, { provider: textField(data, "provider"), modelId: textField(data, "modelId"), usage: readUsage(data?.usage) }),
+          );
+        } else if (entry.type === "ishiki.chat.compact") {
+          const attempts = Array.isArray(data?.attempts) ? data.attempts : [];
+          for (const [index, item] of attempts.entries()) {
+            const attempt = fields(item);
+            const usage = readUsage(attempt?.usage);
+            if (usage === undefined) continue;
+            collected.push(
+              this.usageRecord(
+                record,
+                entry,
+                { provider: textField(attempt, "provider"), modelId: textField(attempt, "modelId"), usage },
+                `${entry.id}-attempt-${index + 1}`,
+              ),
+            );
+          }
+        } else if (entry.type === "event") {
+          if (textField(data, "type") !== "turn.done") return false;
+          const usage = readUsage(data?.totalUsage);
+          if (usage === undefined) return false;
+          const turnId = textField(data, "turnId") ?? entry.turnId ?? "turn";
+          if (turnsWithUsage.has(turnId)) return false;
+          collected.push(this.usageRecord(record, entry, { usage }, `turn:${turnId}`));
+        }
+        return false;
+      },
+    );
+    this.usageCache.set(record.file, { ...checkpoint, records: collected, turnsWithUsage });
     return collected;
   }
 
