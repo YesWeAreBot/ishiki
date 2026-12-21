@@ -1,0 +1,63 @@
+{
+  "name": "koishi-plugin-ishiki-tier-router",
+  "version": "0.0.1",
+  "description": "Calibrated decision-model tier routing ToolcallEngine for Ishiki",
+  "keywords": [
+    "agent",
+    "chatbot",
+    "decision",
+    "engine",
+    "ishiki",
+    "koishi",
+    "plugin",
+    "router"
+  ],
+  "homepage": "https://github.com/YesWeAreBot/ishiki/blob/main/packages/tier-router",
+  "bugs": {
+    "url": "https://github.com/YesWeAreBot/ishiki/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YesWeAreBot/ishiki.git",
+    "directory": "packages/tier-router"
+  },
+  "files": [
+    "lib"
+  ],
+  "type": "module",
+  "main": "./lib/index.cjs",
+  "module": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js",
+      "require": "./lib/index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "devDependencies": {
+    "koishi": "^4.18.11",
+    "koishi-plugin-ishiki": ">=0.0.6 <0.1.0"
+  },
+  "peerDependencies": {
+    "koishi": "^4.18.11",
+    "koishi-plugin-ishiki": ">=0.0.6 <0.1.0"
+  },
+  "koishi": {
+    "description": {
+      "zh": "基于校准决策模型的多模态大小模型动态路由引擎",
+      "en": "Multimodal tier-routing ToolcallEngine for Ishiki powered by calibrated decision models"
+    },
+    "service": {
+      "required": [
+        "ishiki"
+      ]
+    }
+  }
+}
