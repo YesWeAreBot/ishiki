@@ -43,6 +43,9 @@ export interface WillingnessWakeupConfig {
   directForce: boolean;
   participationWindowSeconds: number;
   participationInfluence: number;
+  debounceSeconds: number;
+  bareTriggerDebounceSeconds: number;
+  debounceMaxWaitSeconds: number;
 }
 
 export const WillingnessWakeupConfig = Schema.object({
@@ -69,6 +72,9 @@ export const WillingnessWakeupConfig = Schema.object({
   directForce: Schema.boolean().default(false).description("收到私聊消息时直接唤醒"),
   participationWindowSeconds: Schema.number().min(0).max(86_400).default(60).description("成功回复后保留参与加成的秒数"),
   participationInfluence: Schema.number().min(0).max(1).default(0.5).description("参与窗口内最高的额外增益比例"),
+  debounceSeconds: Schema.number().min(0).max(60).default(0).description("触发回复后提交给模型前的防抖等待秒数，0 表示关闭防抖立即唤醒"),
+  bareTriggerDebounceSeconds: Schema.number().min(0).max(60).default(8).description("纯图片或纯 @（无正文文字）触发时的防抖等待秒数，启用防抖时生效"),
+  debounceMaxWaitSeconds: Schema.number().min(0).max(120).default(15).description("防抖期间连续收到补充消息时的最长等待秒数，启用防抖时生效"),
 });
 
 const DEFAULT_WILLINGNESS: WillingnessWakeupConfig = {
@@ -95,6 +101,9 @@ const DEFAULT_WILLINGNESS: WillingnessWakeupConfig = {
   directForce: false,
   participationWindowSeconds: 60,
   participationInfluence: 0.5,
+  debounceSeconds: 0,
+  bareTriggerDebounceSeconds: 8,
+  debounceMaxWaitSeconds: 15,
 };
 
 interface ParticipationState {
@@ -123,6 +132,23 @@ interface MessageTraits {
   quotesSelf: boolean;
   quotesOther: boolean;
   hasImage: boolean;
+}
+
+interface ContentInspection {
+  mentionsSelf: boolean;
+  mentionsOther: boolean;
+  hasImgTag: boolean;
+  hasSubstantiveText: boolean;
+  hasOtherElement: boolean;
+}
+
+interface PendingWake {
+  agent: Agent;
+  source: string;
+  triggerUsers: Set<string>;
+  startedAt: number;
+  hasSubstantiveText: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 function addressKey(address: WillingnessAddress): string {
@@ -165,6 +191,15 @@ function normalize(config: Partial<WillingnessWakeupConfig>): WillingnessWakeupC
   const maxWillingness = numberAtLeast(merged.maxWillingness, 1, DEFAULT_WILLINGNESS.maxWillingness);
   const hotWindowSeconds = numberWithin(merged.hotWindowSeconds, 0, 86_400, DEFAULT_WILLINGNESS.hotWindowSeconds);
   const warmWindowSeconds = Math.max(hotWindowSeconds, numberWithin(merged.warmWindowSeconds, 0, 86_400, DEFAULT_WILLINGNESS.warmWindowSeconds));
+  const debounceSeconds = numberWithin(merged.debounceSeconds, 0, 60, DEFAULT_WILLINGNESS.debounceSeconds);
+  const bareTriggerDebounceSeconds =
+    debounceSeconds === 0
+      ? 0
+      : Math.max(debounceSeconds, numberWithin(merged.bareTriggerDebounceSeconds, 0, 60, DEFAULT_WILLINGNESS.bareTriggerDebounceSeconds));
+  const debounceMaxWaitSeconds =
+    debounceSeconds === 0
+      ? 0
+      : Math.max(bareTriggerDebounceSeconds, numberWithin(merged.debounceMaxWaitSeconds, 0, 120, DEFAULT_WILLINGNESS.debounceMaxWaitSeconds));
 
   return {
     base: numberAtLeast(merged.base, 0, DEFAULT_WILLINGNESS.base),
@@ -192,6 +227,9 @@ function normalize(config: Partial<WillingnessWakeupConfig>): WillingnessWakeupC
     directForce: merged.directForce === true,
     participationWindowSeconds: numberWithin(merged.participationWindowSeconds, 0, 86_400, DEFAULT_WILLINGNESS.participationWindowSeconds),
     participationInfluence: numberWithin(merged.participationInfluence, 0, 1, DEFAULT_WILLINGNESS.participationInfluence),
+    debounceSeconds,
+    bareTriggerDebounceSeconds,
+    debounceMaxWaitSeconds,
   };
 }
 
@@ -235,18 +273,47 @@ function probabilityOf(score: number, config: WillingnessWakeupConfig): number {
   return Math.min(1, Math.max(0, (score - config.probabilityThreshold) * config.probabilityAmplifier));
 }
 
-function inspectContent(content: string, selfId: string): { mentionsSelf: boolean; mentionsOther: boolean } {
-  if (!content.includes("<at")) return { mentionsSelf: false, mentionsOther: false };
+const INVISIBLE_TEXT_RE = /[\s\u200b-\u200d\ufeff]+/gu;
+
+function inspectContent(content: string, selfId: string): ContentInspection {
   let mentionsSelf = false;
   let mentionsOther = false;
-  for (const element of h.parse(content)) {
-    if (element.type !== "at") continue;
-    const id = element.attrs?.id;
-    if (typeof id !== "string") continue;
-    if (id === selfId) mentionsSelf = true;
-    else mentionsOther = true;
+  let hasImgTag = false;
+  let hasSubstantiveText = false;
+  let hasOtherElement = false;
+
+  const visit = (elements: readonly h[]): void => {
+    for (const element of elements) {
+      if (element.type === "at") {
+        const id = element.attrs?.id;
+        if (typeof id === "string") {
+          if (id === selfId) mentionsSelf = true;
+          else mentionsOther = true;
+        }
+        continue;
+      }
+      if (element.type === "img" || element.type === "image") {
+        hasImgTag = true;
+        continue;
+      }
+      if (element.type === "quote") continue;
+      if (element.type === "text") {
+        const raw = typeof element.attrs?.content === "string" ? element.attrs.content : "";
+        if (raw.replace(INVISIBLE_TEXT_RE, "").length > 0) hasSubstantiveText = true;
+        continue;
+      }
+      hasOtherElement = true;
+      if (Array.isArray(element.children) && element.children.length > 0) visit(element.children);
+    }
+  };
+
+  try {
+    visit(h.parse(content));
+  } catch {
+    if (content.replace(INVISIBLE_TEXT_RE, "").length > 0) hasSubstantiveText = true;
   }
-  return { mentionsSelf, mentionsOther };
+
+  return { mentionsSelf, mentionsOther, hasImgTag, hasSubstantiveText, hasOtherElement };
 }
 
 function sendTarget(args: unknown, host: ExtensionHost): string | undefined {
@@ -286,6 +353,8 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
   private readonly states = new Map<string, ChannelState>();
   private readonly turns = new Map<string, TurnState>();
   private readonly attachments = new Set<string>();
+  private disposed = false;
+  private pendingWake?: PendingWake;
 
   constructor(config: Partial<WillingnessWakeupConfig> = {}, host: ExtensionHost) {
     this.config = normalize(config);
@@ -293,18 +362,62 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
   }
 
   attach(agent: Agent): () => void {
-    let disposed = false;
+    this.disposed = false;
+    this.clearPendingWake();
     const unsubscribe = agent.channel.subscribe("agent", (event) => {
-      if (!disposed) this.handle(agent, event);
+      if (!this.disposed) this.handle(agent, event);
     });
 
     return () => {
-      disposed = true;
+      this.disposed = true;
+      this.clearPendingWake();
       unsubscribe();
       this.states.clear();
       this.turns.clear();
       this.attachments.clear();
     };
+  }
+
+  private clearPendingWake(): void {
+    if (this.pendingWake?.timer !== undefined) clearTimeout(this.pendingWake.timer);
+    this.pendingWake = undefined;
+  }
+
+  private triggerWake(agent: Agent, key: string): void {
+    const turnId = agent.continue();
+    if (turnId !== undefined) this.ensureTurn(turnId).source = key;
+  }
+
+  private schedulePendingWake(now: number, targetDelayMs: number): void {
+    const pending = this.pendingWake;
+    if (pending === undefined) return;
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+
+    const maxWaitMs = this.config.debounceMaxWaitSeconds * 1_000;
+    const remainingMaxMs = Math.max(0, pending.startedAt + maxWaitMs - now);
+    const delayMs = Math.min(targetDelayMs, remainingMaxMs);
+    if (delayMs <= 0) {
+      const { agent, source } = pending;
+      this.clearPendingWake();
+      if (!this.disposed && agent.isIdle()) {
+        this.host?.logger?.debug?.(`wakeup willingness debounce fire (maxWait) source=${source}`);
+        this.triggerWake(agent, source);
+      }
+      return;
+    }
+
+    this.host?.logger?.debug?.(`wakeup willingness debounce scheduled delay=${delayMs}ms bare=${!pending.hasSubstantiveText} source=${pending.source}`);
+    pending.timer = setTimeout(() => {
+      if (this.pendingWake !== pending) return;
+      this.pendingWake = undefined;
+      if (!this.disposed && pending.agent.isIdle()) {
+        this.host?.logger?.debug?.(`wakeup willingness debounce fire source=${pending.source}`);
+        this.triggerWake(pending.agent, pending.source);
+      }
+    }, delayMs);
   }
 
   getCurrentWillingness(address: WillingnessAddress, now = Date.now()): number {
@@ -314,6 +427,9 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
 
   private handle(agent: Agent, event: AgentEvent): void {
     switch (event.type) {
+      case "turn.start":
+        this.clearPendingWake();
+        return;
       case "message.appended":
         this.observeMessage(agent, event);
         return;
@@ -387,10 +503,40 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
     const probability = probabilityOf(state.score, this.config);
     const forced =
       (this.config.directForce && data.isDirect) || (this.config.atMentionForce && traits.mentionsSelf) || (this.config.quoteForce && traits.quotesSelf);
-    if (!agent.isIdle() || (!forced && Math.random() >= probability)) return;
+    const isBare = !content.hasSubstantiveText && !content.hasOtherElement && (traits.hasImage || content.hasImgTag || traits.mentionsSelf);
 
-    const turnId = agent.continue();
-    if (turnId !== undefined) this.ensureTurn(turnId).source = key;
+    if (this.pendingWake !== undefined) {
+      if (!agent.isIdle()) {
+        this.clearPendingWake();
+        return;
+      }
+      const sameChannel = key === this.pendingWake.source;
+      const shouldExtend =
+        sameChannel && (this.pendingWake.triggerUsers.has(data.user.id) || forced || traits.mentionsSelf || traits.quotesSelf || data.isDirect);
+      if (shouldExtend) {
+        this.pendingWake.triggerUsers.add(data.user.id);
+        if (!isBare) this.pendingWake.hasSubstantiveText = true;
+        const targetDelayMs = (!this.pendingWake.hasSubstantiveText && isBare ? this.config.bareTriggerDebounceSeconds : this.config.debounceSeconds) * 1_000;
+        this.schedulePendingWake(now, targetDelayMs);
+      }
+      return;
+    }
+
+    if (!agent.isIdle() || (!forced && Math.random() >= probability)) return;
+    if (this.config.debounceSeconds <= 0) {
+      this.triggerWake(agent, key);
+      return;
+    }
+
+    this.pendingWake = {
+      agent,
+      source: key,
+      triggerUsers: new Set([data.user.id]),
+      startedAt: now,
+      hasSubstantiveText: !isBare,
+    };
+    const initialDelayMs = (isBare ? this.config.bareTriggerDebounceSeconds : this.config.debounceSeconds) * 1_000;
+    this.schedulePendingWake(now, initialDelayMs);
   }
 
   private observeToolStart(event: Extract<AgentEvent, { type: "tool.start" }>): void {

@@ -717,8 +717,161 @@ describe("willingness wakeup engine", () => {
       probabilityThreshold: 55,
       replyCost: 35,
       participationInfluence: 0.5,
+      debounceSeconds: 0,
+      bareTriggerDebounceSeconds: 8,
+      debounceMaxWaitSeconds: 15,
     });
   });
+});
+
+describe("WillingnessWakeupInstance debounce", () => {
+  const context = {
+    domain: { mode: "channel" as const, platform: "test", selfId: "bot", channelId: "channel" },
+    logger,
+  } as unknown as Parameters<typeof WillingnessWakeupInstance.prototype.constructor>[1];
+
+  const baseDebounce = {
+    base: 0,
+    atMention: 100,
+    isQuote: 100,
+    isDirectMessage: 100,
+    imageGain: 100,
+    probabilityThreshold: 100,
+    probabilityAmplifier: 0,
+    atMentionForce: true,
+    quoteForce: true,
+    directForce: true,
+    replyCost: 0,
+    debounceSeconds: 0.08,
+    bareTriggerDebounceSeconds: 0.18,
+    debounceMaxWaitSeconds: 0.35,
+  };
+
+  it("normalizes debounce defaults and clamps bare/max wait bounds", () => {
+    const disabled = new WillingnessWakeupInstance({ debounceSeconds: 0 }, context);
+    expect(disabled.config.debounceSeconds).toBe(0);
+    expect(disabled.config.bareTriggerDebounceSeconds).toBe(0);
+    expect(disabled.config.debounceMaxWaitSeconds).toBe(0);
+
+    const raised = new WillingnessWakeupInstance({ debounceSeconds: 10 }, context);
+    expect(raised.config.debounceSeconds).toBe(10);
+    expect(raised.config.bareTriggerDebounceSeconds).toBe(10);
+    expect(raised.config.debounceMaxWaitSeconds).toBe(15);
+
+    const raisedAll = new WillingnessWakeupInstance({ debounceSeconds: 20 }, context);
+    expect(raisedAll.config.debounceSeconds).toBe(20);
+    expect(raisedAll.config.bareTriggerDebounceSeconds).toBe(20);
+    expect(raisedAll.config.debounceMaxWaitSeconds).toBe(20);
+
+    const clampedBare = new WillingnessWakeupInstance({ debounceSeconds: 6, bareTriggerDebounceSeconds: 3 }, context);
+    expect(clampedBare.config.bareTriggerDebounceSeconds).toBe(6);
+  });
+
+  it("merges consecutive messages from the trigger user into one turn", async () => {
+    const engine = new WillingnessWakeupInstance(baseDebounce, context);
+    const { runtime, bodies } = await makeRuntime({ wakeup: engine, steps: () => [] });
+
+    await runtime.deliver(createdIn("channel", "m1", '<at id="bot"/> first part', { isDirect: false, user: { id: "u1" } }));
+    await sleep(30);
+    expect(bodies).toHaveLength(0);
+
+    await runtime.deliver(createdIn("channel", "m2", "second part", { isDirect: false, user: { id: "u1" } }));
+    await waitForTurns(runtime, 1);
+
+    expect(bodies).toHaveLength(1);
+    const prompt = promptOf(bodies[0]);
+    expect(prompt).toContain("first part");
+    expect(prompt).toContain("second part");
+  }, 15_000);
+
+  it("waits longer for bare @bot and bare image triggers, then switches back on text", async () => {
+    const engine = new WillingnessWakeupInstance(baseDebounce, context);
+    const { runtime, bodies } = await makeRuntime({ wakeup: engine, steps: () => [] });
+
+    // 纯 @bot 触发应等待更长的 bareTriggerDebounceSeconds（180ms）
+    await runtime.deliver(createdIn("channel", "at-only", '<at id="bot"/>   \u200b', { isDirect: false, user: { id: "u1" } }));
+    await sleep(110);
+    expect(bodies).toHaveLength(0);
+    await waitForTurns(runtime, 1);
+    expect(bodies).toHaveLength(1);
+
+    // 纯图片触发后同用户补发文字，切回常规防抖（80ms）并合并为同一轮
+    const started = Date.now();
+    await runtime.deliver(createdIn("channel", "img-only", `<img src="data:image/png;base64,${PNG}"/>`, { isDirect: true, user: { id: "u1" } }));
+    await sleep(40);
+    await runtime.deliver(createdIn("channel", "follow-text", "please check this", { isDirect: true, user: { id: "u1" } }));
+    await waitForTurns(runtime, 2);
+
+    const elapsed = Date.now() - started;
+    expect(bodies).toHaveLength(2);
+    expect(promptOf(bodies[1])).toContain("please check this");
+    expect(elapsed).toBeGreaterThanOrEqual(100);
+    expect(elapsed).toBeLessThan(260);
+  }, 15_000);
+
+  it("does not extend for unrelated bystander messages but extends for another @bot", async () => {
+    const engine = new WillingnessWakeupInstance(
+      { ...baseDebounce, debounceSeconds: 0.1, bareTriggerDebounceSeconds: 0.22, debounceMaxWaitSeconds: 0.5 },
+      context,
+    );
+    const { runtime, bodies } = await makeRuntime({ wakeup: engine, steps: () => [] });
+
+    const t0 = Date.now();
+    await runtime.deliver(createdIn("channel", "a1", '<at id="bot"/> question', { isDirect: false, user: { id: "u1" } }));
+    await sleep(50);
+    await runtime.deliver(createdIn("channel", "b1", "unrelated chat", { isDirect: false, user: { id: "u2" } }));
+    await waitForTurns(runtime, 1);
+    expect(Date.now() - t0).toBeLessThan(180);
+
+    const t1 = Date.now();
+    await runtime.deliver(createdIn("channel", "a2", '<at id="bot"/> first ask', { isDirect: false, user: { id: "u1" } }));
+    await sleep(60);
+    await runtime.deliver(createdIn("channel", "c1", '<at id="bot"/> second ask', { isDirect: false, user: { id: "u3" } }));
+    await waitForTurns(runtime, 2);
+    expect(Date.now() - t1).toBeGreaterThanOrEqual(140);
+    expect(promptOf(bodies[1])).toContain("first ask");
+    expect(promptOf(bodies[1])).toContain("second ask");
+  }, 15_000);
+
+  it("caps continuous follow-ups at debounceMaxWaitSeconds", async () => {
+    const engine = new WillingnessWakeupInstance(
+      { ...baseDebounce, debounceSeconds: 0.1, bareTriggerDebounceSeconds: 0.2, debounceMaxWaitSeconds: 0.25 },
+      context,
+    );
+    const { runtime, bodies } = await makeRuntime({ wakeup: engine, steps: () => [] });
+
+    const started = Date.now();
+    await runtime.deliver(createdIn("channel", "s0", '<at id="bot"/> start', { isDirect: false, user: { id: "u1" } }));
+    for (let i = 1; i <= 5; i += 1) {
+      await sleep(55);
+      if (bodies.length > 0) break;
+      await runtime.deliver(createdIn("channel", `s${i}`, `part ${i}`, { isDirect: false, user: { id: "u1" } }));
+    }
+    await waitForTurns(runtime, 1);
+    const elapsed = Date.now() - started;
+    expect(bodies).toHaveLength(1);
+    expect(elapsed).toBeGreaterThanOrEqual(220);
+    expect(elapsed).toBeLessThan(400);
+  }, 15_000);
+
+  it("cancels pending debounce timer on turn.start and dispose", async () => {
+    const engine1 = new WillingnessWakeupInstance(baseDebounce, context);
+    const { runtime: rt1, bodies: bodies1 } = await makeRuntime({ wakeup: engine1, steps: () => [] });
+    await rt1.deliver(createdIn("channel", "w1", '<at id="bot"/> hello', { isDirect: false, user: { id: "u1" } }));
+    await sleep(25);
+    rt1.wake();
+    await waitForTurns(rt1, 1);
+    await sleep(140);
+    expect(bodies1).toHaveLength(1);
+
+    const engine2 = new WillingnessWakeupInstance(baseDebounce, context);
+    const { runtime: rt2, bodies: bodies2 } = await makeRuntime({ wakeup: engine2, steps: () => [] });
+    await rt2.deliver(createdIn("channel", "w2", '<at id="bot"/> bye', { isDirect: false, user: { id: "u1" } }));
+    await sleep(25);
+    await rt2.stop();
+    await sleep(140);
+    expect(bodies2).toHaveLength(0);
+  }, 15_000);
 });
 
 describe("declared wake windows (end-to-end)", () => {
