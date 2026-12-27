@@ -1,5 +1,6 @@
-import type { LanguageModelV4Message, LanguageModelV4Prompt } from "koishi-plugin-ishiki";
+import type { LanguageModelV4Message, LanguageModelV4Prompt } from "@yesimagent/core";
 
+import { MEMORY_HEAD } from "../../context/render.js";
 import { DEFAULT_FAST_RULE_MAX_CHARS, DEFAULT_IMAGE_POLICY, DEFAULT_MAX_IMAGES, DEFAULT_STICKER_MAX_BYTES, type TierRouterImagePolicy } from "./config.js";
 
 export interface PromptImage {
@@ -34,11 +35,12 @@ export interface FastRuleOptions {
 const FAST_CHEAP_RE =
   /^(?:摸+|摸摸头|蹭+|贴+|抱+|亲+|戳+|戳一戳|早|早安|早上好|早呀|早哦|午安|中午好|下午好|晚上好|晚安|晚安安|晚安呀|好梦|在吗|在不在|喵+|呜+|草+|哈+|嘿嘿|哼哼|\?+|？+|!+|！+|~+|～+)$/iu;
 
-const CHAT_LINE_PREFIX_RE = /^\[\d{2}-\d{2}\s+\d{2}:\d{2}\]\s+[^#]+?#([^\s:]+):\s*/u;
-const MEMORY_HEADER_PREFIX = "（历史记忆摘要，仅供背景参考";
+const CHAT_LINE_PREFIX_RE = /^\[\d{2}-\d{2}\s+\d{2}:\d{2}\]\s+.+?\s+#([^\s:]+):\s*/u;
+const MEMORY_HEADER_PREFIX = MEMORY_HEAD.slice(0, 14);
 const PLATFORM_ATTACHMENT_PREFIX = "Attachment material from platform ";
 const TOOL_ATTACHMENT_PREFIX = "Attachment material from tool ";
 const TASK_ATTACHMENT_PREFIX = "Attachment material from task ";
+const MAX_FOCUS_LINES = 6;
 
 function isPacingReminderText(text: string): boolean {
   return text.startsWith("Step budget: ") || text.startsWith("Your previous step ended with plain assistant text,");
@@ -108,7 +110,8 @@ function extractUserTextAndFiles(message: Extract<LanguageModelV4Message, { role
 
   return {
     text: isPlatformAttachment || isToolAttachment || isTaskAttachment ? "" : texts.join("\n"),
-    files: isPlatformAttachment ? files.map((file) => (attachmentMessageId === undefined ? file : { ...file, messageId: attachmentMessageId })) : [],
+    files:
+      isToolAttachment || isTaskAttachment ? [] : files.map((file) => (attachmentMessageId === undefined ? file : { ...file, messageId: attachmentMessageId })),
     isToolAttachment,
     isTaskAttachment,
   };
@@ -307,9 +310,12 @@ export function analyzePromptForRouting(prompt: LanguageModelV4Prompt, options: 
   historyLines.reverse();
 
   let focusLines = pendingLines;
-  if (pendingLines.length > 3) {
-    historyLines.push(...pendingLines.slice(0, -2));
-    focusLines = pendingLines.slice(-2);
+  if (pendingLines.length > MAX_FOCUS_LINES) {
+    const overflow = pendingLines.slice(0, -MAX_FOCUS_LINES);
+    const tailLines = pendingLines.slice(-MAX_FOCUS_LINES);
+    const addressedOverflow = overflow.filter((line) => /<(?:at|quote|img)\b/iu.test(line));
+    historyLines.push(...overflow);
+    focusLines = addressedOverflow.length > 0 ? [...addressedOverflow.slice(-2), ...tailLines] : tailLines;
   }
 
   const focusIds = new Set<string>();

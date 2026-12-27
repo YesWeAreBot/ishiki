@@ -2,8 +2,9 @@ import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
 
-import type { ExtensionHost, JSONValue } from "koishi-plugin-ishiki";
+import type { JSONValue } from "@yesimagent/core";
 
+import type { ExtensionHost } from "../../extension.js";
 import { DEFAULT_DECISION_ENDPOINT, DEFAULT_GOOGLE_DECISION_MODEL, type TierRouterImagePolicy } from "./config.js";
 import type { PromptImage } from "./prompt.js";
 
@@ -17,7 +18,7 @@ export interface DecisionInput {
 
 export interface DecisionVerdict {
   tier: RouteTier;
-  via: "decision-text" | "decision-multimodal" | "decision-gateway" | "oversize-image";
+  via: "decision-text" | "decision-multimodal" | "decision-gateway" | "oversize-image" | "gateway-image-fallback";
   pCheap: number;
   pAdvanced: number;
   confidence: number;
@@ -100,6 +101,7 @@ function postJson(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let cleanupAbort: (() => void) | undefined;
+    let destroyActive: (() => void) | undefined;
 
     const finish = (cb: () => void): void => {
       if (settled) return;
@@ -109,19 +111,21 @@ function postJson(
       cb();
     };
 
-    const bindAbort = (destroy: () => void): void => {
-      if (!signal) return;
-      const onAbort = (): void => {
-        destroy();
-        finish(() => reject(createAbortError()));
-      };
+    const fail = (error: unknown): void => {
+      destroyActive?.();
+      finish(() => reject(error));
+    };
+
+    if (signal) {
+      const onAbort = (): void => fail(createAbortError());
       signal.addEventListener("abort", onAbort, { once: true });
       cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-    };
+    }
 
     const handleResponse = (res: http.IncomingMessage): void => {
       const chunks: Buffer[] = [];
       res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", (error) => finish(() => reject(error)));
       res.on("end", () => {
         const text = Buffer.concat(chunks).toString("utf8");
         finish(() => resolve({ status: res.statusCode ?? 0, text }));
@@ -141,11 +145,8 @@ function postJson(
         },
         handleResponse,
       );
-      timer = setTimeout(() => {
-        req.destroy();
-        finish(() => reject(new Error(`decision request timeout after ${timeoutMs}ms`)));
-      }, timeoutMs);
-      bindAbort(() => req.destroy());
+      destroyActive = () => req.destroy();
+      timer = setTimeout(() => fail(new Error(`decision request timeout after ${timeoutMs}ms`)), timeoutMs);
       req.on("error", (error) => finish(() => reject(error)));
       req.write(payload);
       req.end();
@@ -153,24 +154,54 @@ function postJson(
     }
 
     const proxy = new URL(trimmedProxy);
+    const targetPort = target.port || (target.protocol === "http:" ? "80" : "443");
+    const connectHeaders: Record<string, string> = {};
+    if (proxy.username || proxy.password) {
+      const auth = Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`, "utf8").toString("base64");
+      connectHeaders["proxy-authorization"] = `Basic ${auth}`;
+    }
     const connectReq = http.request({
       host: proxy.hostname,
       port: Number(proxy.port) || 80,
       method: "CONNECT",
-      path: `${target.hostname}:${target.port || 443}`,
+      path: `${target.hostname}:${targetPort}`,
+      headers: connectHeaders,
     });
-    timer = setTimeout(() => {
-      connectReq.destroy();
-      finish(() => reject(new Error(`decision proxy timeout after ${timeoutMs}ms`)));
-    }, timeoutMs);
-    bindAbort(() => connectReq.destroy());
+    destroyActive = () => connectReq.destroy();
+    timer = setTimeout(() => fail(new Error(`decision proxy timeout after ${timeoutMs}ms`)), timeoutMs);
 
     connectReq.on("connect", (res, socket) => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
       if (res.statusCode !== 200) {
         socket.destroy();
         finish(() => reject(new Error(`proxy CONNECT status ${res.statusCode}`)));
         return;
       }
+      if (target.protocol === "http:") {
+        const req = http.request(
+          {
+            hostname: target.hostname,
+            port: Number(targetPort),
+            path: `${target.pathname}${target.search}`,
+            method: "POST",
+            headers: requestHeaders,
+            createConnection: () => socket,
+          },
+          handleResponse,
+        );
+        destroyActive = () => {
+          req.destroy();
+          socket.destroy();
+        };
+        req.on("error", (error) => finish(() => reject(error)));
+        req.write(payload);
+        req.end();
+        return;
+      }
+
       const tlsSocket = tls.connect({ socket, servername: target.hostname });
       tlsSocket.on("error", (error) => finish(() => reject(error)));
       const req = https.request(
@@ -183,6 +214,11 @@ function postJson(
         },
         handleResponse,
       );
+      destroyActive = () => {
+        req.destroy();
+        tlsSocket.destroy();
+        socket.destroy();
+      };
       req.on("error", (error) => finish(() => reject(error)));
       req.write(payload);
       req.end();
@@ -305,7 +341,7 @@ export async function queryGoogleDecisions(input: DecisionInput, credentials: De
 
 /**
  * 复用 Ishiki `models.yaml` 中已声明的 `type: decision` 模型执行路由判定。
- * 由于网关 `doDecide` 仅接受 JSON `state`，在 `prefer-advanced` 模式下若当前消息带图直接走高级模型。
+ * 由于网关 `doDecide` 仅接受 JSON `state`，在 `prefer-advanced` / `always-advanced` 模式下若当前消息带图直接走高级模型。
  */
 export async function queryGatewayDecision(
   gateway: ExtensionHost["gateway"],
@@ -316,7 +352,7 @@ export async function queryGatewayDecision(
   if (input.images.length > 0 && options.imagePolicy !== "decide") {
     return {
       tier: "advanced",
-      via: "oversize-image",
+      via: "gateway-image-fallback",
       pCheap: 0,
       pAdvanced: 1,
       confidence: 1,

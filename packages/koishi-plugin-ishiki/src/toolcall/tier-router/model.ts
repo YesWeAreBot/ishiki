@@ -4,7 +4,7 @@ import type {
   LanguageModelV4GenerateResult,
   LanguageModelV4StreamPart,
   LanguageModelV4StreamResult,
-} from "koishi-plugin-ishiki";
+} from "@yesimagent/core";
 
 import type { TierRouterImagePolicy } from "./config.js";
 import type { DecisionTransport, RouteTier } from "./decision.js";
@@ -60,16 +60,21 @@ async function guardCheapStream(source: ReadableStream<LanguageModelV4StreamPart
   const reader = source.getReader();
   const head: LanguageModelV4StreamPart[] = [];
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      throw new Error("cheap model stream ended before producing content");
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        throw new Error("cheap model stream ended before producing content");
+      }
+      if (value.type === "error") {
+        throw value.error instanceof Error ? value.error : new Error(String(value.error));
+      }
+      head.push(value);
+      if (!PREAMBLE_PARTS.has(value.type)) break;
     }
-    if (value.type === "error") {
-      throw value.error instanceof Error ? value.error : new Error(String(value.error));
-    }
-    head.push(value);
-    if (!PREAMBLE_PARTS.has(value.type)) break;
+  } catch (error) {
+    await reader.cancel(error).catch(() => undefined);
+    throw error;
   }
 
   return new ReadableStream<LanguageModelV4StreamPart>({

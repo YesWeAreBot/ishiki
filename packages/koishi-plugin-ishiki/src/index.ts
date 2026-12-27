@@ -37,6 +37,7 @@ import {
   MorphXmlToolcallEngine,
   NativeToolcallEngine,
   Qwen3CoderToolcallEngine,
+  TierRouterToolcallEngine,
   ToolcallEngine,
   YamlXmlToolcallEngine,
 } from "./toolcall/index.js";
@@ -167,6 +168,7 @@ QQ交流群：[857518324](https://qm.qq.com/q/EeL0FDu3JK)`;
     ctx.plugin(Qwen3CoderToolcallEngine);
     ctx.plugin(MorphXmlToolcallEngine);
     ctx.plugin(YamlXmlToolcallEngine);
+    ctx.plugin(TierRouterToolcallEngine);
 
     this.management = new Management(this, ctx, this.logger);
     this.commands = new IshikiCommands(this, ctx);
