@@ -785,57 +785,60 @@ describe("WillingnessWakeupInstance debounce", () => {
   }, 15_000);
 
   it("waits longer for bare @bot and bare image triggers, then switches back on text", async () => {
-    const engine = new WillingnessWakeupInstance(baseDebounce, context);
+    const engine = new WillingnessWakeupInstance(
+      { ...baseDebounce, debounceSeconds: 0.1, bareTriggerDebounceSeconds: 0.3, debounceMaxWaitSeconds: 0.6 },
+      context,
+    );
     const { runtime, bodies } = await makeRuntime({ wakeup: engine, steps: () => [] });
 
-    // 纯 @bot 触发应等待更长的 bareTriggerDebounceSeconds（180ms）
+    // 纯 @bot 触发应等待更长的 bareTriggerDebounceSeconds（300ms）
     await runtime.deliver(createdIn("channel", "at-only", '<at id="bot"/>   \u200b', { isDirect: false, user: { id: "u1" } }));
-    await sleep(110);
+    await sleep(140);
     expect(bodies).toHaveLength(0);
     await waitForTurns(runtime, 1);
     expect(bodies).toHaveLength(1);
 
-    // 纯图片触发后同用户补发文字，切回常规防抖（80ms）并合并为同一轮
+    // 纯图片触发后同用户补发文字，切回常规防抖（100ms）并合并为同一轮
     const started = Date.now();
     await runtime.deliver(createdIn("channel", "img-only", `<img src="data:image/png;base64,${PNG}"/>`, { isDirect: true, user: { id: "u1" } }));
-    await sleep(40);
+    await sleep(50);
     await runtime.deliver(createdIn("channel", "follow-text", "please check this", { isDirect: true, user: { id: "u1" } }));
     await waitForTurns(runtime, 2);
 
     const elapsed = Date.now() - started;
     expect(bodies).toHaveLength(2);
     expect(promptOf(bodies[1])).toContain("please check this");
-    expect(elapsed).toBeGreaterThanOrEqual(100);
-    expect(elapsed).toBeLessThan(260);
+    expect(elapsed).toBeGreaterThanOrEqual(120);
+    expect(elapsed).toBeLessThan(290);
   }, 15_000);
 
   it("does not extend for unrelated bystander messages but extends for another @bot", async () => {
     const engine = new WillingnessWakeupInstance(
-      { ...baseDebounce, debounceSeconds: 0.1, bareTriggerDebounceSeconds: 0.22, debounceMaxWaitSeconds: 0.5 },
+      { ...baseDebounce, debounceSeconds: 0.14, bareTriggerDebounceSeconds: 0.28, debounceMaxWaitSeconds: 0.6 },
       context,
     );
     const { runtime, bodies } = await makeRuntime({ wakeup: engine, steps: () => [] });
 
     const t0 = Date.now();
     await runtime.deliver(createdIn("channel", "a1", '<at id="bot"/> question', { isDirect: false, user: { id: "u1" } }));
-    await sleep(50);
+    await sleep(80);
     await runtime.deliver(createdIn("channel", "b1", "unrelated chat", { isDirect: false, user: { id: "u2" } }));
     await waitForTurns(runtime, 1);
-    expect(Date.now() - t0).toBeLessThan(180);
+    expect(Date.now() - t0).toBeLessThan(220);
 
     const t1 = Date.now();
     await runtime.deliver(createdIn("channel", "a2", '<at id="bot"/> first ask', { isDirect: false, user: { id: "u1" } }));
-    await sleep(60);
+    await sleep(80);
     await runtime.deliver(createdIn("channel", "c1", '<at id="bot"/> second ask', { isDirect: false, user: { id: "u3" } }));
     await waitForTurns(runtime, 2);
-    expect(Date.now() - t1).toBeGreaterThanOrEqual(140);
+    expect(Date.now() - t1).toBeGreaterThanOrEqual(190);
     expect(promptOf(bodies[1])).toContain("first ask");
     expect(promptOf(bodies[1])).toContain("second ask");
   }, 15_000);
 
   it("caps continuous follow-ups at debounceMaxWaitSeconds", async () => {
     const engine = new WillingnessWakeupInstance(
-      { ...baseDebounce, debounceSeconds: 0.1, bareTriggerDebounceSeconds: 0.2, debounceMaxWaitSeconds: 0.25 },
+      { ...baseDebounce, debounceSeconds: 0.12, bareTriggerDebounceSeconds: 0.24, debounceMaxWaitSeconds: 0.28 },
       context,
     );
     const { runtime, bodies } = await makeRuntime({ wakeup: engine, steps: () => [] });
@@ -843,18 +846,18 @@ describe("WillingnessWakeupInstance debounce", () => {
     const started = Date.now();
     await runtime.deliver(createdIn("channel", "s0", '<at id="bot"/> start', { isDirect: false, user: { id: "u1" } }));
     for (let i = 1; i <= 5; i += 1) {
-      await sleep(55);
+      await sleep(60);
       if (bodies.length > 0) break;
       await runtime.deliver(createdIn("channel", `s${i}`, `part ${i}`, { isDirect: false, user: { id: "u1" } }));
     }
     await waitForTurns(runtime, 1);
     const elapsed = Date.now() - started;
     expect(bodies).toHaveLength(1);
-    expect(elapsed).toBeGreaterThanOrEqual(220);
-    expect(elapsed).toBeLessThan(400);
+    expect(elapsed).toBeGreaterThanOrEqual(240);
+    expect(elapsed).toBeLessThan(600);
   }, 15_000);
 
-  it("cancels pending debounce timer on turn.start and dispose", async () => {
+  it("cancels pending debounce timer on turn.start and dispose without affecting a newer attach", async () => {
     const engine1 = new WillingnessWakeupInstance(baseDebounce, context);
     const { runtime: rt1, bodies: bodies1 } = await makeRuntime({ wakeup: engine1, steps: () => [] });
     await rt1.deliver(createdIn("channel", "w1", '<at id="bot"/> hello', { isDirect: false, user: { id: "u1" } }));
@@ -871,6 +874,16 @@ describe("WillingnessWakeupInstance debounce", () => {
     await rt2.stop();
     await sleep(140);
     expect(bodies2).toHaveLength(0);
+
+    // 复用同一引擎实例先后挂载时，旧挂载的清理函数不得关闭新挂载的防抖唤醒
+    const sharedEngine = new WillingnessWakeupInstance(baseDebounce, context);
+    const { runtime: firstRt } = await makeRuntime({ wakeup: sharedEngine, steps: () => [] });
+    const { runtime: secondRt, bodies: secondBodies } = await makeRuntime({ wakeup: sharedEngine, steps: () => [] });
+    await firstRt.stop();
+    await secondRt.deliver(createdIn("channel", "w3", '<at id="bot"/> still alive', { isDirect: false, user: { id: "u1" } }));
+    await waitForTurns(secondRt, 1);
+    expect(secondBodies).toHaveLength(1);
+    expect(promptOf(secondBodies[0])).toContain("still alive");
   }, 15_000);
 });
 

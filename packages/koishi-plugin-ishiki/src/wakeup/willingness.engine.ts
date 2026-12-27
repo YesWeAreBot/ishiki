@@ -143,11 +143,13 @@ interface ContentInspection {
 }
 
 interface PendingWake {
+  session: number;
   agent: Agent;
   source: string;
   triggerUsers: Set<string>;
   startedAt: number;
   hasSubstantiveText: boolean;
+  isDisposed: () => boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -353,7 +355,7 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
   private readonly states = new Map<string, ChannelState>();
   private readonly turns = new Map<string, TurnState>();
   private readonly attachments = new Set<string>();
-  private disposed = false;
+  private attachSession = 0;
   private pendingWake?: PendingWake;
 
   constructor(config: Partial<WillingnessWakeupConfig> = {}, host: ExtensionHost) {
@@ -362,19 +364,23 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
   }
 
   attach(agent: Agent): () => void {
-    this.disposed = false;
+    let disposed = false;
+    const session = ++this.attachSession;
+    const isDisposed = (): boolean => disposed;
     this.clearPendingWake();
     const unsubscribe = agent.channel.subscribe("agent", (event) => {
-      if (!this.disposed) this.handle(agent, event);
+      if (!disposed) this.handle(agent, event, session, isDisposed);
     });
 
     return () => {
-      this.disposed = true;
-      this.clearPendingWake();
+      disposed = true;
+      if (this.pendingWake?.session === session) this.clearPendingWake();
       unsubscribe();
-      this.states.clear();
-      this.turns.clear();
-      this.attachments.clear();
+      if (this.attachSession === session) {
+        this.states.clear();
+        this.turns.clear();
+        this.attachments.clear();
+      }
     };
   }
 
@@ -400,9 +406,9 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
     const remainingMaxMs = Math.max(0, pending.startedAt + maxWaitMs - now);
     const delayMs = Math.min(targetDelayMs, remainingMaxMs);
     if (delayMs <= 0) {
-      const { agent, source } = pending;
+      const { agent, source, isDisposed } = pending;
       this.clearPendingWake();
-      if (!this.disposed && agent.isIdle()) {
+      if (!isDisposed() && agent.isIdle()) {
         this.host?.logger?.debug?.(`wakeup willingness debounce fire (maxWait) source=${source}`);
         this.triggerWake(agent, source);
       }
@@ -413,7 +419,7 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
     pending.timer = setTimeout(() => {
       if (this.pendingWake !== pending) return;
       this.pendingWake = undefined;
-      if (!this.disposed && pending.agent.isIdle()) {
+      if (!pending.isDisposed() && pending.agent.isIdle()) {
         this.host?.logger?.debug?.(`wakeup willingness debounce fire source=${pending.source}`);
         this.triggerWake(pending.agent, pending.source);
       }
@@ -425,13 +431,13 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
     return state === undefined ? this.config.initialWillingness : decayedScore(state.score, state, now, this.config);
   }
 
-  private handle(agent: Agent, event: AgentEvent): void {
+  private handle(agent: Agent, event: AgentEvent, session: number, isDisposed: () => boolean): void {
     switch (event.type) {
       case "turn.start":
         this.clearPendingWake();
         return;
       case "message.appended":
-        this.observeMessage(agent, event);
+        this.observeMessage(agent, event, session, isDisposed);
         return;
       case "tool.start":
         this.observeToolStart(event);
@@ -453,7 +459,7 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
     }
   }
 
-  private observeMessage(agent: Agent, event: Extract<AgentEvent, { type: "message.appended" }>): void {
+  private observeMessage(agent: Agent, event: Extract<AgentEvent, { type: "message.appended" }>, session: number, isDisposed: () => boolean): void {
     const message = event.message;
     if (message.role !== "custom") return;
     if (message.type === "ishiki.attachment") {
@@ -529,11 +535,13 @@ export class WillingnessWakeupInstance implements WakeupEngineInstance {
     }
 
     this.pendingWake = {
+      session,
       agent,
       source: key,
       triggerUsers: new Set([data.user.id]),
       startedAt: now,
       hasSubstantiveText: !isBare,
+      isDisposed,
     };
     const initialDelayMs = (isBare ? this.config.bareTriggerDebounceSeconds : this.config.debounceSeconds) * 1_000;
     this.schedulePendingWake(now, initialDelayMs);
