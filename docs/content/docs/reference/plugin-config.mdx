@@ -365,13 +365,14 @@ narrative 引擎来自独立插件 `koishi-plugin-ishiki-narrative`，安装并�
 
 ### toolcall
 
-| engine | 说明 |
-| --- | --- |
-| `native` | 模型原生 function call，无配置段 |
-| `v3` | JSON OUTPUT 协议，每步输出 `thoughts`（observe/analyze_infer/plan 三段）+ `actions` |
-| `hermes` / `qwen3coder` / `morph-xml` / `yaml-xml` | 对应文本输出协议，由解析引擎从纯文本中提取调用，无需模型原生支持 |
+| engine | 配置段 | 说明 |
+| --- | --- | --- |
+| `native` | 无 | 模型原生 function call |
+| `v3` | 无 | JSON OUTPUT 协议，每步输出 `thoughts`（observe/analyze_infer/plan 三段）+ `actions` |
+| `hermes` / `qwen3coder` / `morph-xml` / `yaml-xml` | 无 | 对应文本输出协议，由解析引擎从纯文本中提取调用，无需模型原生支持 |
+| `tier-router` | `tier-router` | 基于校准决策模型的多模态大小模型动态路由（原生 function call）：`cheapModel`（必填）、`backend: "google-decisions" \| "gateway"`、`decisionModel`、`apiKey`、`credentialFile`、`endpoint`、`proxyUrl`、`cheapThreshold: 0.58`、`imagePolicy: "prefer-advanced" \| "always-advanced" \| "decide"`、`imageCheapThreshold: 0.92`、`stickerMaxBytes: 262144`、`maxImages: 2`、`timeoutMs: 5000`、`enableFastRule: true`、`fastRuleMaxChars: 10`、`botNames: []`、`decisionInstructions: ""` |
 
-协议引擎均无 profile 级配置段。
+文本协议引擎均无 profile 级配置段。
 
 ## 默认 profile 示例
 

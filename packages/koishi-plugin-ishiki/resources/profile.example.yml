@@ -228,6 +228,30 @@ attachment:
 #     minIntervalMs: 2000 # 同一频道连续主动唤醒之间的最小间隔
 #     debounceMs: 800 # 同批消息的合并等待时间
 #     maxWaitMs: 2500 # 首批消息等待合并的最长时间
+
+# ── toolcall.tier-router（内置大小模型动态路由引擎）────────────────────────────
+# 在每轮第 1 步用校准决策模型（0 输出 Token）把简单日常分流至 cheapModel，
+# 复杂任务与非贴纸图片留在 Profile 原主模型，同轮后续步锁定首步模型。
+# 启用时走原生 function call，不与文本工具协议引擎叠加。
+#
+# model: provider:advanced-model
+# toolcall:
+#   engine: tier-router
+#   tier-router:
+#     cheapModel: provider:cheap-model   # 必填：简单日常路由到的轻量模型或模型组引用
+#     backend: google-decisions          # google-decisions（支持多模态传图）或 gateway
+#     credentialFile: ""                 # 可选：独立 JSON 凭据文件（含 apiKey/endpoint/decisionModel/proxyUrl）
+#     apiKey: ""                         # 可选：支持 ${ENV_VAR}，留空时读取 credentialFile
+#     decisionModel: ""                  # google-decisions 默认 gemini-decision-1；gateway 填 models.yaml 中的 decision 引用
+#     proxyUrl: ""                       # 可选：HTTP CONNECT 代理地址
+#     cheapThreshold: 0.58               # 纯文本走轻量模型的最低校准概率
+#     imagePolicy: prefer-advanced       # prefer-advanced / always-advanced / decide
+#     imageCheapThreshold: 0.92          # 单张小表情贴纸走轻量模型的最低校准概率
+#     stickerMaxBytes: 262144            # 允许进入多模态判定的贴纸字节上限
+#     maxImages: 2                       # 送入多模态决策的最大图片张数
+#     timeoutMs: 5000                    # 决策超时（毫秒），超时自动回退主模型
+#     enableFastRule: true               # 无图超短寒暄本地 0ms 直通
+#     botNames: []                       # Bot 昵称列表，用于剥离 @名称 提及
 #     conversationMs: 120000 # bot 发言后的对话延续窗口
 #     contextMaxAgeMs: 900000 # 判定可读取的历史消息最大年龄
 #     decisionMaxAgeMs: 10000 # 消息与判定结果允许等待的最长时间
