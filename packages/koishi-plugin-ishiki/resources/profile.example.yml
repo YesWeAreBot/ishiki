@@ -182,6 +182,9 @@ attachment:
 #     directForce: false           # 收到私聊时直接唤醒
 #     participationWindowSeconds: 60 # 成功回复后参与加成保留的秒数
 #     participationInfluence: 0.5  # 参与窗口内最高的额外加成比例
+#     debounceSeconds: 0           # 触发后提交给模型前的防抖秒数；0 关闭（推荐 5）
+#     bareTriggerDebounceSeconds: 8 # 纯图片或纯 @（无正文文字）触发时的防抖秒数
+#     debounceMaxWaitSeconds: 15   # 连续补充消息时的最长等待上限（秒）
 
 # ── profiles/jev/profile.yaml ───────────────────────────────────────────────
 # JEV 是 Ishiki 核心内置唤醒引擎。规则命中时直接唤醒，其余消息合并后询问模型。
