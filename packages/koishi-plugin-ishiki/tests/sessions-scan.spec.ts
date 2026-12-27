@@ -258,6 +258,50 @@ describe("Sessions incremental scan and console refresh throttling", () => {
     expect((await usageProvider.get()).totals.calls).toBe(2);
   });
 
+  it("invalidates an in-flight stale read when refresh() is triggered concurrently", async () => {
+    const { root, file } = await setupDataDir();
+    await writeFile(file, `${JSON.stringify(assistantMessage("a1", 100, "t1", 8, 2))}\n`);
+
+    const app = await startApp(root, true);
+    const fakeConsole = app.get("console") as unknown as FakeConsole;
+    const host = app.get("ishiki")!;
+    const sessionsProvider = app.get("console.services.ishikiSessions")!;
+    fakeConsole.clients = { c1: {}, c2: {} };
+
+    const staleLoaded = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const originalList = host.management.sessions.list.bind(host.management.sessions);
+    let callCount = 0;
+    vi.spyOn(host.management.sessions, "list").mockImplementation(async (...args) => {
+      callCount += 1;
+      if (callCount === 1) {
+        const stale = await originalList(...args);
+        staleLoaded.resolve();
+        await gate.promise;
+        return stale;
+      }
+      return originalList(...args);
+    });
+
+    const staleRead = sessionsProvider.get();
+    await staleLoaded.promise;
+    await appendFile(file, `${JSON.stringify(assistantMessage("a2", 200, "t2", 12, 3))}\n`);
+    fakeConsole.deliveredData.length = 0;
+    await sessionsProvider.refresh();
+
+    await vi.waitFor(() => {
+      expect(fakeConsole.deliveredData.filter((item) => item.key === "ishikiSessions")).toHaveLength(2);
+    });
+    const delivered = fakeConsole.deliveredData.filter((item) => item.key === "ishikiSessions");
+    const deliveredSnapshot = delivered[0]?.value as { sessions: Array<{ entries: number }> } | undefined;
+    expect(deliveredSnapshot?.sessions[0]?.entries).toBe(2);
+
+    // 旧请求延迟返回后不得污染短缓存
+    gate.resolve();
+    expect((await staleRead).sessions[0]?.entries).toBe(1);
+    expect((await sessionsProvider.get()).sessions[0]?.entries).toBe(2);
+  });
+
   it("throttles sessions.appended console refreshes, skips when idle, and cleans up timers on dispose", async () => {
     const { root, file } = await setupDataDir();
     await writeFile(file, `${JSON.stringify(userMessage("m1", 100, "hi"))}\n`);

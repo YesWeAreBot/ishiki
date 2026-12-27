@@ -140,7 +140,7 @@ async function scanLinesTracked(
   file: string,
   checkpoint: FileScanCheckpoint | undefined,
   onReset: () => void,
-  visit: (text: string, offset: number, line: number, nextOffset: number) => boolean | void,
+  visit: (text: string, offset: number, line: number, nextOffset: number) => void,
 ): Promise<FileScanCheckpoint> {
   const handle = await open(file, "r");
   try {
@@ -191,9 +191,8 @@ async function scanLinesTracked(
         const text = raw.replace(/\r$/, "");
         const offset = lineStart;
         lineStart += Buffer.byteLength(raw, "utf8") + 1;
-        const stop = visit(text, offset, line, lineStart);
+        visit(text, offset, line, lineStart);
         line++;
-        if (stop) break;
         index = buffer.indexOf("\n");
       }
     }
@@ -203,9 +202,9 @@ async function scanLinesTracked(
       line++;
     }
     if (headFilled < head.length) head = head.subarray(0, headFilled);
-    const completeNewline = info.size === 0 ? true : readAny ? lastByte === 10 : canIncremental;
+    const completeNewline = position === 0 ? true : readAny ? lastByte === 10 : canIncremental;
     return {
-      size: info.size,
+      size: position,
       mtimeMs: info.mtimeMs,
       ino: info.ino,
       birthtimeMs: info.birthtimeMs,

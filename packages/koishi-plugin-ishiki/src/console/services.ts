@@ -26,11 +26,14 @@ abstract class SharedIshikiService<T> extends IshikiService<T> {
   private pending: Promise<T> | undefined;
   private cachedValue: T | undefined;
   private cachedAt = 0;
+  private generation = 0;
 
   protected abstract load(): Promise<T>;
 
   override async refresh(forced = true): Promise<void> {
+    this.generation += 1;
     this.cachedAt = 0;
+    this.pending = undefined;
     await super.refresh(forced);
   }
 
@@ -39,10 +42,13 @@ abstract class SharedIshikiService<T> extends IshikiService<T> {
     if (this.cachedValue !== undefined && Date.now() - this.cachedAt < SHARED_SNAPSHOT_TTL_MS) {
       return this.cachedValue;
     }
+    const generation = this.generation;
     const task = this.load()
       .then((value) => {
-        this.cachedValue = value;
-        this.cachedAt = Date.now();
+        if (this.generation === generation) {
+          this.cachedValue = value;
+          this.cachedAt = Date.now();
+        }
         return value;
       })
       .finally(() => {

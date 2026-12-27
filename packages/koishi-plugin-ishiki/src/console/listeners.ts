@@ -50,39 +50,30 @@ export function installConsole(ctx: Context, host: Ishiki): void {
     void ctx.get("console.services.ishikiRuntimes")?.refresh();
     void ctx.get("console.services.ishikiProfiles")?.refresh();
   });
-  let sessionsRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-  let usageRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
 
   // `sessions.appended` 保持实时推送；重快照服务合并节流并在无控制台客户端时跳过，避免活跃群聊触发刷新风暴。
-  const scheduleSessionsRefresh = (): void => {
-    if (sessionsRefreshTimer !== undefined) return;
-    sessionsRefreshTimer = setTimeout(() => {
-      sessionsRefreshTimer = undefined;
-      const consoleService = ctx.get("console");
-      if (consoleService === undefined || Object.keys(consoleService.clients).length === 0) return;
-      void ctx.get("console.services.ishikiSessions")?.refresh();
-    }, SESSIONS_REFRESH_THROTTLE_MS);
+  const createThrottledRefresh = (serviceKey: "console.services.ishikiSessions" | "console.services.ishikiUsage", delayMs: number): (() => void) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return () => {
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        if (timer !== undefined) timers.delete(timer);
+        timer = undefined;
+        const consoleService = ctx.get("console");
+        if (consoleService === undefined || Object.keys(consoleService.clients).length === 0) return;
+        void ctx.get(serviceKey)?.refresh();
+      }, delayMs);
+      timers.add(timer);
+    };
   };
 
-  const scheduleUsageRefresh = (): void => {
-    if (usageRefreshTimer !== undefined) return;
-    usageRefreshTimer = setTimeout(() => {
-      usageRefreshTimer = undefined;
-      const consoleService = ctx.get("console");
-      if (consoleService === undefined || Object.keys(consoleService.clients).length === 0) return;
-      void ctx.get("console.services.ishikiUsage")?.refresh();
-    }, USAGE_REFRESH_THROTTLE_MS);
-  };
+  const scheduleSessionsRefresh = createThrottledRefresh("console.services.ishikiSessions", SESSIONS_REFRESH_THROTTLE_MS);
+  const scheduleUsageRefresh = createThrottledRefresh("console.services.ishikiUsage", USAGE_REFRESH_THROTTLE_MS);
 
   ctx.on("dispose", () => {
-    if (sessionsRefreshTimer !== undefined) {
-      clearTimeout(sessionsRefreshTimer);
-      sessionsRefreshTimer = undefined;
-    }
-    if (usageRefreshTimer !== undefined) {
-      clearTimeout(usageRefreshTimer);
-      usageRefreshTimer = undefined;
-    }
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
   });
 
   management.events.on("sessions.appended", (payload) => {
