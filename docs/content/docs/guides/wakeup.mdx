@@ -132,12 +132,16 @@ wakeup:
     directForce: false            # 收到私聊时跳过概率直接唤醒
     participationWindowSeconds: 60 # 回复后参与加成保留的秒数
     participationInfluence: 0.5   # 参与窗口内最高的额外加成比例
+    debounceSeconds: 0            # 触发后提交给模型前的防抖秒数；0 关闭（推荐 5）
+    bareTriggerDebounceSeconds: 8 # 纯图片或纯 @（无正文文字）触发时的防抖秒数
+    debounceMaxWaitSeconds: 15    # 连续补充消息时的最长等待上限（秒）
 ```
 
 调节思路：
 
 - **太话痨**：调高 `probabilityThreshold` 或 `replyCost`，或调低 `base`。
 - **太沉默**：反向调节，或调高 `decayHalfLifeSeconds` 让意愿保留更久。
+- **用户习惯拆句或先发图再打字**：将 `debounceSeconds` 设为 `5`（默认 `0` 关闭，保持即时响应），可搭配 `bareTriggerDebounceSeconds: 8` 和 `debounceMaxWaitSeconds: 15`。防抖期间，原触发用户连发或他人 `@`/引用机器人/私聊会顺延重置倒计时（补入正文文字后切回常规等待）；同频道无关路人的普通闲聊不会拖延倒计时。
 - `keywords` 命中会把本轮加分乘以 `keywordMultiplier`，话题相关时更容易被唤醒。
 - `atMentionForce`、`quoteForce`、`directForce` 分别让对应情形跳过概率判断；引擎仍会在 Agent 空闲时才开启轮次。
 
